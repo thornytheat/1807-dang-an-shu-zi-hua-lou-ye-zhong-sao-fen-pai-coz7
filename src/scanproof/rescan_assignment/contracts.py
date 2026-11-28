@@ -27,10 +27,11 @@ class rescan_Placement:
     units: int
     position: int | None
     resolution: tuple[str,...]
+    locked: bool = False
 
     def public(self):
         return {**self.candidate.public(), 'state': self.state, 'units': self.units,
-                'position': self.position, 'resolution': self.resolution}
+                'position': self.position, 'resolution': self.resolution, 'locked': self.locked}
 
 @dataclass(frozen=True, slots=True)
 class rescan_Plan:
@@ -45,3 +46,18 @@ class rescan_Plan:
             rescan_totals[rescan_item.state] = rescan_totals.get(rescan_item.state, 0) + 1
         return {'capacity': self.budget, 'used': self.budget-self.remaining, 'remaining': self.remaining,
                 'states': rescan_totals, 'by_area': dict(self.area_usage), 'total': len(self.queue)}
+
+@dataclass(frozen=True, slots=True)
+class rescan_Trial:
+    plan: rescan_Plan
+    base_revision: int
+    swap_limit: int
+    swap_used: int
+    active_swaps: tuple[str,...]
+    area_exits: tuple[str,...]
+    locked_references: tuple[str,...]
+
+    def summary(self):
+        return {**self.plan.summary(), 'swap_limit': self.swap_limit, 'swap_used': self.swap_used,
+                'active_swaps': len(self.active_swaps), 'area_exits': len(self.area_exits),
+                'locked': len(self.locked_references)}

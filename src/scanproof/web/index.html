@@ -16,7 +16,9 @@
   <form id="controls" class="tools">
     <label for="capacity">扫描台分钟<input id="capacity" type="number" min="0" max="5000" required></label>
     <label for="unavailable">停用分区<select id="unavailable"><option value="">无</option></select></label>
+    <label for="swap-limit">换单上限<input id="swap-limit" type="number" min="0" max="5000" value="0"></label>
     <button type="submit" id="preview">重算方案</button>
+    <button type="button" id="redispatch">重派试算</button>
     <button type="button" class="secondary" id="export">下载 CSV</button>
     <button type="button" class="secondary" id="issue" disabled>签发方案</button>
     <output id="feedback" aria-live="polite">正在加载单据</output>
@@ -38,6 +40,8 @@
     </section>
     <section class="panel" id="detail"><div class="paneltop"><h2>原卷审计</h2><span id="detail-area"></span></div>
       <div id="record"><p>选择一张业务单据查看。</p></div>
+      <p id="scan-actions"><button type="button" id="mark-started" disabled>登记开扫（锁定占位）</button></p>
+      <p id="redispatch-summary" class="plot-caption"></p>
     </section>
   </main>
   <footer><span id="data-stamp"></span><a href="/docs">接口文档</a></footer>

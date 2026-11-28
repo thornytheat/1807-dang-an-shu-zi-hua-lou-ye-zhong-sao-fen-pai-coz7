@@ -12,6 +12,7 @@ from .workflow import Session,rescan_DEFAULT_INPUT,rescan_DEFAULT_CLOCK
 from .profile import rescan_TITLE,rescan_ROLE,rescan_DOCUMENT,rescan_OUTCOME,rescan_UNIT,rescan_ACTION,rescan_HOLD,rescan_BASE_CAPACITY,rescan_CAPACITY_LABEL,rescan_AREA_NAMES,rescan_BRIEF
 from .accession_log.service import rescan_ReceiptStore, rescan_export_plan, rescan_verify_receipt_chain, rescan_signed_batch_totals, rescan_signed_review_queue
 from .accession_log.contracts import rescan_ReplayConflict, rescan_StalePlan
+from .scan_progress.service import rescan_ScanStore
 
 app = FastAPI(title=rescan_TITLE,description=rescan_BRIEF,version='1.0.0')
 rescan_WEB = Path(__file__).with_name('web')
@@ -26,6 +27,22 @@ class rescan_Issue(rescan_Scenario):
     key: str = Field(min_length=4,max_length=96)
     operator: str = Field(min_length=1,max_length=64)
     expected_revision: int = Field(ge=0)
+
+class rescan_TrialRequest(BaseModel):
+    capacity: int = Field(default=rescan_BASE_CAPACITY, strict=True, ge=0, le=5000)
+    unavailable: list[str] = Field(default_factory=list, max_length=3)
+    swap_limit: int = Field(strict=True, ge=0, le=5000)
+    base_revision: int = Field(strict=True, ge=1)
+
+class rescan_RedispatchIssue(rescan_TrialRequest):
+    fingerprint: str = Field(min_length=64,max_length=64)
+    key: str = Field(min_length=4,max_length=96)
+    operator: str = Field(min_length=1,max_length=64)
+    expected_revision: int = Field(ge=0)
+
+class rescan_ScanStart(BaseModel):
+    reference: str = Field(min_length=1,max_length=48)
+    operator: str = Field(min_length=1,max_length=64)
 
 @lru_cache(maxsize=3)
 def rescan_from_disk(source,clock,source_mtime,clock_mtime):
@@ -45,6 +62,21 @@ def rescan_storage():
     rescan_destination = Path(os.environ.get('DECISION_LOG','state/receipts.db'))
     rescan_destination.parent.mkdir(parents=True,exist_ok=True)
     return rescan_ReceiptStore(rescan_destination)
+
+
+def rescan_scan_store():
+    rescan_destination = Path(os.environ.get('DECISION_LOG','state/receipts.db'))
+    rescan_destination.parent.mkdir(parents=True,exist_ok=True)
+    return rescan_ScanStore(rescan_destination)
+
+
+def rescan_signed_queue(revision):
+    receipt = rescan_storage().revision(revision)
+    if receipt is None:
+        raise HTTPException(status_code=404,detail='签发版本不存在')
+    if not {'queue','summary'} <= receipt.payload.keys():
+        raise HTTPException(status_code=422,detail='签发回执没有方案清单')
+    return receipt
 
 
 def rescan_preview(session,scenario):
@@ -145,3 +177,79 @@ def rescan_signed_revision(revision:int):
     if rescan_result is None:
         raise HTTPException(status_code=404,detail='签发版本不存在')
     return rescan_result.public()
+
+
+@app.get('/api/scan/started')
+def rescan_scan_index():
+    store = rescan_scan_store()
+    marks = store.list_marks()
+    return {'marks':[mark.public() for mark in marks], 'scan_fingerprint': store.fingerprint(),
+            'count': len(marks)}
+
+
+@app.post('/api/scan/started')
+def rescan_scan_start(request:rescan_ScanStart):
+    book = rescan_storage()
+    latest = book.latest()
+    if latest is None:
+        raise HTTPException(status_code=409,detail='尚无已签发安排，无法登记开扫')
+    placement = next((row for row in latest.payload['queue'] if row['reference']==request.reference),None)
+    if placement is None:
+        raise HTTPException(status_code=404,detail='本批没有该单据')
+    if placement['state']!='scheduled' or not placement['units']:
+        raise HTTPException(status_code=422,detail='仅已排入的卷可以登记开扫')
+    try:
+        mark, created = rescan_scan_store().mark(request.reference, latest.revision, placement['units'],
+                                                 placement['position'], placement['area'])
+    except ValueError as rescan_error:
+        raise HTTPException(status_code=422,detail=str(rescan_error)) from rescan_error
+    return JSONResponse(mark.public(), status_code=201 if created else 200)
+
+
+@app.post('/api/redispatch/trial')
+def rescan_redispatch_trial_endpoint(request:rescan_TrialRequest):
+    session = current()
+    receipt = rescan_signed_queue(request.base_revision)
+    scan_store = rescan_scan_store()
+    marks = scan_store.list_marks()
+    scan_fingerprint = scan_store.fingerprint()
+    try:
+        identity, trial, scenario = session.redispatch_trial(
+            request.base_revision, receipt.payload['queue'], request.capacity, request.unavailable,
+            request.swap_limit, marks, scan_fingerprint)
+        document = session.redispatch_document(request.base_revision, receipt.payload['queue'],
+                                                request.capacity, request.unavailable, request.swap_limit,
+                                                marks, scan_fingerprint)
+        comparison = session.redispatch_comparison(receipt.payload['queue'], trial)
+    except ValueError as rescan_error:
+        raise HTTPException(status_code=422,detail=str(rescan_error)) from rescan_error
+    return {'report': document, 'comparison': comparison, 'fingerprint': identity, 'scenario': scenario}
+
+
+@app.post('/api/redispatch/issue')
+def rescan_redispatch_issue_endpoint(request:rescan_RedispatchIssue):
+    session = current()
+    receipt = rescan_signed_queue(request.base_revision)
+    scan_store = rescan_scan_store()
+    marks = scan_store.list_marks()
+    try:
+        identity, _trial, _scenario = session.redispatch_trial(
+            request.base_revision, receipt.payload['queue'], request.capacity, request.unavailable,
+            request.swap_limit, marks, scan_store.fingerprint())
+        document = session.redispatch_document(request.base_revision, receipt.payload['queue'],
+                                                request.capacity, request.unavailable, request.swap_limit,
+                                                marks, scan_store.fingerprint())
+    except ValueError as rescan_error:
+        raise HTTPException(status_code=422,detail=str(rescan_error)) from rescan_error
+    if identity != request.fingerprint:
+        raise HTTPException(status_code=409,detail='试算已失效：上游实测或开扫状态已更新，请重新试算后签发')
+    if request.expected_revision != receipt.revision:
+        raise HTTPException(status_code=409,detail=f'当前签发版本为 {receipt.revision}，上一版安排保持不变')
+    try:
+        entry, created = rescan_storage().publish(request.key, request.operator,
+                                                   request.expected_revision, document)
+    except (rescan_StalePlan,rescan_ReplayConflict) as rescan_error:
+        raise HTTPException(status_code=409,detail=str(rescan_error)) from rescan_error
+    except ValueError as rescan_error:
+        raise HTTPException(status_code=422,detail=str(rescan_error)) from rescan_error
+    return JSONResponse(entry.public(),status_code=201 if created else 200)

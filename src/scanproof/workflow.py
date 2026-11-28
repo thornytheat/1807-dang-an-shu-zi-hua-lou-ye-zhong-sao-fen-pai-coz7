@@ -11,7 +11,8 @@ from .missing_boost.service import rescan_fit, rescan_paired, rescan_local_sensi
 from .scan_scorecard.service import rescan_calibrate, rescan_evaluate, rescan_benchmark, rescan_audit_residuals, rescan_reliability_points, rescan_choose_operating_threshold
 from .scanner_shift.service import rescan_watch, rescan_conditional_population, rescan_isolate_mix, rescan_paired_historical_reasons, rescan_observable_shift_alerts
 from .rescan_assignment.service import rescan_build_plan, rescan_judge, rescan_affected, rescan_reserve_sensitivity, rescan_availability_impact
-from .accession_log.service import rescan_fingerprint
+from .rescan_assignment.redispatch import rescan_redispatch, rescan_redispatch_diff, rescan_reconstruct_candidate
+from .accession_log.wire import rescan_fingerprint
 
 rescan_DATA = Path(__file__).resolve().parents[2]/'sample_data'
 rescan_DEFAULT_INPUT = rescan_DATA/'scanproof-business-export.csv'
@@ -101,3 +102,27 @@ class Session:
         before = self.preview()[1]
         after = self.preview(capacity,unavailable)[1]
         return {'before':before.summary(),'after':after.summary(),'changed':rescan_affected(before,after)}
+
+    def redispatch_trial(self, previous_revision, previous_queue, capacity, unavailable, swap_limit, marks, scan_fingerprint):
+        """基于上一版已签发安排试算重派，返回绑定全部输入的指纹与试算快照。"""
+        previous = {}
+        for row in previous_queue:
+            previous[row['reference']] = {**row, 'candidate': rescan_reconstruct_candidate(row)}
+        scenario = {'capacity': capacity, 'unavailable': sorted(set(unavailable)), 'swap_limit': swap_limit}
+        trial = rescan_redispatch(self.candidates, previous, capacity, scenario['unavailable'],
+                                  swap_limit, marks, previous_revision)
+        identity = rescan_fingerprint({'source': self.data_key, 'base_revision': previous_revision,
+                                       'scenario': scenario, 'scan_progress': scan_fingerprint})
+        return identity, trial, scenario
+
+    def redispatch_document(self, previous_revision, previous_queue, capacity, unavailable, swap_limit, marks, scan_fingerprint):
+        identity, trial, scenario = self.redispatch_trial(
+            previous_revision, previous_queue, capacity, unavailable, swap_limit, marks, scan_fingerprint)
+        return {'scenario': scenario, 'base_revision': previous_revision, 'fingerprint': identity,
+                'summary': trial.summary(), 'queue': [item.public() for item in trial.plan.queue],
+                'trial': {'swap_used': trial.swap_used, 'active_swaps': list(trial.active_swaps),
+                          'area_exits': list(trial.area_exits), 'locked': list(trial.locked_references)},
+                'evidence': self.evidence()}
+
+    def redispatch_comparison(self, previous_queue, trial):
+        return {'changed': rescan_redispatch_diff(previous_queue, trial.plan)}
